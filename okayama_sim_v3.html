@@ -1,0 +1,348 @@
+
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>岡山：交通手段シミュレーター（v3）</title>
+  <link rel="preconnect" href="https://{s}.tile.openstreetmap.org">
+  <link rel="preconnect" href="https://router.project-osrm.org">
+  <style>
+    html, body { height: 100%; margin: 0; font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Hiragino Sans", "Noto Sans JP", sans-serif; }
+    header { padding: 10px 14px; border-bottom: 1px solid #eee; }
+    h1 { font-size: 18px; margin: 0 0 6px; }
+    .wrap { display: grid; grid-template-columns: 320px 1fr; height: calc(100% - 64px); }
+    .side { border-right: 1px solid #eee; overflow: auto; padding: 12px; }
+    .main { display: grid; grid-template-rows: 1fr auto; height: 100%; }
+    #map { height: 100%; }
+    .panel { border-top: 1px solid #eee; padding: 10px 12px; max-height: 38vh; overflow: auto; }
+    label { display:block; font-size: 12px; color: #333; margin: 10px 0 4px; }
+    select, button { width: 100%; padding: 8px; font-size: 14px; }
+    .row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 6px; }
+    th, td { border-bottom: 1px solid #eee; padding: 6px 8px; text-align: right; }
+    th:first-child, td:first-child { text-align: left; position: sticky; left: 0; background: #fff; }
+    .badge { display:inline-block; font-size: 11px; padding: 2px 6px; border-radius: 10px; background: #f1f5ff; border:1px solid #d5e2ff; color:#2c59c4; }
+    .note { font-size: 12px; color:#666; line-height:1.5; }
+    .legend { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-top:6px; }
+    .legend span { display:inline-flex; align-items:center; gap:4px; font-size:12px; }
+    .chip { width:16px; height:4px; display:inline-block; background:#000; }
+    .train { background:#222; }
+    .walk { background:#2a8; }
+    .bike { background:#48a; }
+    .drive { background:#d66; }
+    .bus { background:#f80; }
+    .rail { background:#555; height:2px; }
+    .err { color:#b00020; font-size:12px; }
+    .ok { color:#0a7f3f; font-size:12px; }
+  </style>
+
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin=""/>
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+</head>
+<body>
+  <header>
+    <h1>岡山：交通手段シミュレーター（v3） <span class="badge">Classroom 埋め込み可</span></h1>
+    <div class="note">
+      出発・到着の学区（代表点）を選ぶと、ルートと数値が表示されます。徒歩/自転車/自動車はOSRMにより道路網に沿って計算。
+      バスは自動車ルートを基準に速度・費用を補正。電車は「出発地→最寄駅（徒歩）」「駅間（直線近似）」「最寄駅→到着地（徒歩）」の3区間で構成。
+      背景に <b>OpenRailwayMap</b> の鉄道路線を重ねています。
+    </div>
+  </header>
+
+  <div class="wrap">
+    <div class="side">
+      <div class="row">
+        <div>
+          <label>出発（学区代表点）</label>
+          <select id="start"></select>
+        </div>
+        <div>
+          <label>到着（学区代表点）</label>
+          <select id="goal"></select>
+        </div>
+      </div>
+      <label>鉄道オーバーレイ</label>
+      <div class="row">
+        <button id="toggleRail">表示 / 非表示</button>
+        <button id="swap">入れ替え</button>
+      </div>
+      <div class="legend">
+        <span><i class="chip walk"></i>徒歩</span>
+        <span><i class="chip bike"></i>自転車</span>
+        <span><i class="chip drive"></i>自動車</span>
+        <span><i class="chip bus"></i>バス</span>
+        <span><i class="chip train"></i>電車（駅間は直線近似）</span>
+      </div>
+      <p class="note">※ バス：平均速度25km/h、運賃30円/km、CO₂ 0.08kg/km（ディーゼル）<br>
+      ※ 電車：平均速度60km/h、運賃30円/km、CO₂ 0.02kg/km（JR概算）。駅間距離は曲線補正×1.20。</p>
+      <div id="msg" class="ok"></div>
+    </div>
+
+    <div class="main">
+      <div id="map"></div>
+      <div class="panel">
+        <strong>結果（往路）</strong>
+        <table id="resultTbl">
+          <thead>
+            <tr>
+              <th>手段</th>
+              <th>距離 (km)</th>
+              <th>時間 (分)</th>
+              <th>費用 (円)</th>
+              <th>CO₂ (kg)</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+<script>
+// ---- Verified station coordinates (岡山県内＋近傍) ----
+// Source notes: values were checked against Wikipedia/Mapion/NAVITIME official-like pages.
+// See the project description for citations.
+const STATIONS = {
+  "岡山駅": {lat:34.6663694, lon:133.9185889}, // Wikipedia
+  "倉敷駅": {lat:34.6020694, lon:133.7656750}, // Wikipedia
+  "津山駅": {lat:35.0547500, lon:134.0030139}, // Wikipedia
+  "宇野駅": {lat:34.4945028, lon:133.9538778}, // Wikipedia
+  "笠岡駅": {lat:34.5050000, lon:133.5048333}, // Wikipedia
+  "井原駅": {lat:34.5929139, lon:133.4689528}, // Wikipedia
+  "総社駅": {lat:34.6735250, lon:133.7381000}, // Wikipedia
+  "備中高梁駅": {lat:34.7896111, lon:133.6175833}, // Wikipedia
+  "新見駅": {lat:34.9768889, lon:133.4706111}, // Wikipedia
+  "伊部駅": {lat:34.7445833, lon:134.1769722}, // Wikipedia
+  "邑久駅": {lat:34.6763333, lon:134.0731111}, // Wikipedia
+  "熊山駅": {lat:34.7966111, lon:134.1083056}, // Wikipedia
+  "中国勝山駅": {lat:35.0793611, lon:133.6973333}, // Wikipedia/Mapion
+  "林野駅": {lat:35.0136596, lon:134.1509076}, // Mapion
+  "鴨方駅": {lat:34.5269360, lon:133.5870680}, // NAVITIME
+  "和気駅": {lat:34.7972762, lon:134.1526035}, // Mapion
+  "早島駅": {lat:34.6022444, lon:133.8332694}, // Wikipedia
+  "里庄駅": {lat:34.5078472, lon:133.5509361}, // Wikipedia
+  "矢掛駅": {lat:34.6292556, lon:133.5898889}, // Wikipedia
+  "院庄駅": {lat:35.0590472, lon:133.9573556}, // Wikipedia
+  "勝間田駅": {lat:35.0358889, lon:134.1189833}, // Wikipedia
+  "あわくら温泉駅": {lat:35.1888900, lon:134.3369400}, // Wikipedia
+  "誕生寺駅": {lat:34.9514667, lon:133.9594500}, // Wikipedia
+  "弓削駅": {lat:34.9255083, lon:133.9578389}, // Wikipedia
+  "足守駅": {lat:34.6982028, lon:133.8029278}  // Wikipedia
+};
+
+// ---- Municipality representative points & nearest station mapping ----
+// Representative coordinates are approximate centroids near city halls or central schools.
+const PLACES = [
+  {name:"岡山市", lat:34.6618, lon:133.9350, station:"岡山駅"},
+  {name:"倉敷市", lat:34.5850, lon:133.7710, station:"倉敷駅"},
+  {name:"津山市", lat:35.0694, lon:134.0046, station:"津山駅"},
+  {name:"玉野市", lat:34.4939, lon:133.9459, station:"宇野駅"},
+  {name:"笠岡市", lat:34.5072, lon:133.5079, station:"笠岡駅"},
+  {name:"井原市", lat:34.5966, lon:133.4637, station:"井原駅"},
+  {name:"総社市", lat:34.6757, lon:133.7363, station:"総社駅"},
+  {name:"高梁市", lat:34.7886, lon:133.6177, station:"備中高梁駅"},
+  {name:"新見市", lat:34.9832, lon:133.4683, station:"新見駅"},
+  {name:"備前市", lat:34.7532, lon:134.1952, station:"伊部駅"},
+  {name:"瀬戸内市", lat:34.6490, lon:134.0892, station:"邑久駅"},
+  {name:"赤磐市", lat:34.8282, lon:134.0868, station:"熊山駅"},
+  {name:"真庭市", lat:35.0734, lon:133.7099, station:"中国勝山駅"},
+  {name:"美作市", lat:35.0081, lon:134.1420, station:"林野駅"},
+  {name:"浅口市", lat:34.5161, lon:133.5804, station:"鴨方駅"},
+  {name:"和気町", lat:34.8070, lon:134.1597, station:"和気駅"},
+  {name:"早島町", lat:34.6020, lon:133.8330, station:"早島駅"},
+  {name:"里庄町", lat:34.5083, lon:133.5515, station:"里庄駅"},
+  {name:"矢掛町", lat:34.6221, lon:133.5943, station:"矢掛駅"},
+  {name:"新庄村", lat:35.1995, lon:133.5530, station:"中国勝山駅"},
+  {name:"鏡野町", lat:35.0650, lon:133.9954, station:"院庄駅"},
+  {name:"勝央町", lat:35.0533, lon:134.1291, station:"勝間田駅"},
+  {name:"奈義町", lat:35.1796, lon:134.1786, station:"勝間田駅"},
+  {name:"西粟倉村", lat:35.1720, lon:134.3514, station:"あわくら温泉駅"},
+  {name:"久米南町", lat:34.8916, lon:133.9334, station:"誕生寺駅"},
+  {name:"美咲町", lat:34.9734, lon:133.9978, station:"弓削駅"},
+  {name:"吉備中央町", lat:34.8702, lon:133.7193, station:"足守駅"}
+];
+
+// Map init
+const map = L.map('map', { zoomControl: true }).setView([34.80, 133.90], 9);
+const osm = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+  attribution: '&copy; OpenStreetMap contributors'
+}).addTo(map);
+
+// OpenRailwayMap overlay
+const rail = L.tileLayer('https://{s}.tile.openrailwaymap.org/standard/{z}/{x}/{y}.png', {
+  attribution: '&copy; OpenRailwayMap contributors',
+  opacity: 0.7
+});
+
+document.getElementById('toggleRail').addEventListener('click', () => {
+  if (map.hasLayer(rail)) { map.removeLayer(rail); }
+  else { rail.addTo(map); }
+});
+
+// Markers layer
+const placeLayer = L.layerGroup().addTo(map);
+
+// Populate selects
+const startSel = document.getElementById('start');
+const goalSel = document.getElementById('goal');
+PLACES.forEach((p, idx) => {
+  const o1 = document.createElement('option');
+  o1.value = idx; o1.textContent = p.name; startSel.appendChild(o1);
+  const o2 = document.createElement('option');
+  o2.value = idx; o2.textContent = p.name; goalSel.appendChild(o2);
+});
+startSel.value = "0"; // 岡山市
+goalSel.value = "1";  // 倉敷市
+
+document.getElementById('swap').addEventListener('click', () => {
+  const a = startSel.value; startSel.value = goalSel.value; goalSel.value = a;
+  run();
+});
+
+// Utility: Haversine (km)
+function haversine(lat1, lon1, lat2, lon2) {
+  const R = 6371;
+  const toRad = (d) => d*Math.PI/180;
+  const dLat = toRad(lat2-lat1);
+  const dLon = toRad(lon2-lon1);
+  const a = Math.sin(dLat/2)**2 + Math.cos(toRad(lat1))*Math.cos(toRad(lat2))*Math.sin(dLon/2)**2;
+  return R*2*Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
+}
+
+// Route colors
+const COLORS = {
+  walking: "#1e9b8a",
+  cycling: "#3b6ea8",
+  driving: "#d04f4f",
+  bus: "#ff8800",
+  train: "#222222"
+};
+
+// Layers for polylines
+let layers = {walking:null, cycling:null, driving:null, bus:null, trainWalk1:null, trainMain:null, trainWalk2:null};
+let markers = [];
+
+// Clear map overlays
+function clearMap() {
+  Object.keys(layers).forEach(k => {
+    if (layers[k]) { map.removeLayer(layers[k]); layers[k]=null; }
+  });
+  markers.forEach(m => map.removeLayer(m));
+  markers = [];
+  placeLayer.clearLayers();
+}
+
+// Draw place markers
+function drawMarkers(a, b) {
+  const start = L.marker([a.lat, a.lon]).bindPopup("出発："+a.name).addTo(placeLayer);
+  const goal = L.marker([b.lat, b.lon]).bindPopup("到着："+b.name).addTo(placeLayer);
+  markers.push(start, goal);
+}
+
+// Request OSRM polyline and summary
+async function osrmRoute(profile, a, b) {
+  const url = `https://router.project-osrm.org/route/v1/${profile}/${a.lon},${a.lat};${b.lon},${b.lat}?overview=full&geometries=geojson`;
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`OSRM ${profile} error`);
+  const json = await res.json();
+  if (!json.routes || !json.routes.length) throw new Error("no route");
+  const r = json.routes[0];
+  return { distance_km: r.distance/1000, duration_min: r.duration/60, geojson: r.geometry };
+}
+
+function fmt(n, digits=1) { return (Math.round(n*10**digits)/10**digits).toFixed(digits); }
+
+async function run() {
+  const s = PLACES[+startSel.value];
+  const g = PLACES[+goalSel.value];
+  clearMap();
+  drawMarkers(s, g);
+  // Fit
+  map.fitBounds([[s.lat,s.lon],[g.lat,g.lon]], {padding:[30,30]});
+
+  // Nearest stations
+  const sStName = s.station;
+  const gStName = g.station;
+  const sSt = STATIONS[sStName], gSt = STATIONS[gStName];
+
+  // Show station markers
+  const ms = L.marker([sSt.lat, sSt.lon]).bindPopup(`最寄駅（出発側）：${sStName}`).addTo(placeLayer);
+  const mg = L.marker([gSt.lat, gSt.lon]).bindPopup(`最寄駅（到着側）：${gStName}`).addTo(placeLayer);
+  markers.push(ms, mg);
+
+  const tbody = document.querySelector("#resultTbl tbody");
+  tbody.innerHTML = "";
+  const pushRow = (mode, km, min, yen, co2) => {
+    const tr = document.createElement("tr");
+    const name = ({walking:"徒歩", cycling:"自転車", driving:"自動車", bus:"バス", train:"電車"})[mode];
+    tr.innerHTML = `<td>${name}</td><td>${fmt(km,1)}</td><td>${fmt(min,0)}</td><td>${fmt(yen,0)}</td><td>${fmt(co2,2)}</td>`;
+    tbody.appendChild(tr);
+  };
+
+  const msg = document.getElementById('msg');
+  msg.className = "ok";
+  msg.textContent = "ルート計算中…";
+
+  try {
+    // Walking
+    const w = await osrmRoute("walking", s, g);
+    layers.walking = L.geoJSON(w.geojson, {style:{color:COLORS.walking, weight:5, opacity:0.7}}).addTo(map);
+    pushRow("walking", w.distance_km, w.duration_min, 0, w.distance_km*0); // 徒歩は費用・CO2 0とする
+
+    // Cycling
+    const c = await osrmRoute("cycling", s, g);
+    layers.cycling = L.geoJSON(c.geojson, {style:{color:COLORS.cycling, weight:5, opacity:0.7}}).addTo(map);
+    // 自転車：速度15km/h相当、CO2 0.005kg/km（製造分を無視した概算）
+    const c_time = (c.distance_km/15)*60;
+    pushRow("cycling", c.distance_km, c_time, 0, c.distance_km*0.005);
+
+    // Driving
+    const d = await osrmRoute("driving", s, g);
+    layers.driving = L.geoJSON(d.geojson, {style:{color:COLORS.driving, weight:5, opacity:0.7}}).addTo(map);
+    // 自動車：燃費12km/L, ガソリン@170円/L, CO2 2.3kg/L
+    const d_fuelL = d.distance_km/12;
+    const d_cost = d_fuelL*170;
+    const d_co2 = d_fuelL*2.3;
+    pushRow("driving", d.distance_km, d.duration_min, d_cost, d_co2);
+
+    // Bus (based on driving distance, slower speed)
+    const b_km = d.distance_km;
+    const b_time = (b_km/25)*60; // 25km/h
+    const b_cost = b_km*30;
+    const b_co2 = b_km*0.08;
+    // For visualization, show same geometry as driving but different color
+    layers.bus = L.geoJSON(d.geojson, {style:{color:COLORS.bus, weight:4, dashArray:'6 6', opacity:0.7}}).addTo(map);
+    pushRow("bus", b_km, b_time, b_cost, b_co2);
+
+    // Train (walk -> station, station->station straight, walk -> destination)
+    const sWalk = await osrmRoute("walking", {lat:s.lat, lon:s.lon}, {lat:sSt.lat, lon:sSt.lon});
+    const gWalk = await osrmRoute("walking", {lat:gSt.lat, lon:gSt.lon}, {lat:g.lat, lon:g.lon});
+    layers.trainWalk1 = L.geoJSON(sWalk.geojson, {style:{color:COLORS.train, weight:5, opacity:0.75}}).addTo(map);
+    layers.trainWalk2 = L.geoJSON(gWalk.geojson, {style:{color:COLORS.train, weight:5, opacity:0.75}}).addTo(map);
+    // Station-to-station straight segment
+    const st2st = L.polyline([[sSt.lat,sSt.lon],[gSt.lat,gSt.lon]], {color:COLORS.train, weight:5, opacity:0.75}).addTo(map);
+    layers.trainMain = st2st;
+
+    const railKmStraight = haversine(sSt.lat, sSt.lon, gSt.lat, gSt.lon);
+    const railKm = railKmStraight * 1.20; // 曲線補正
+    const train_km = sWalk.distance_km + railKm + gWalk.distance_km;
+    const train_time = (railKm/60)*60 + sWalk.duration_min + gWalk.duration_min; // 60km/h
+    const train_cost = railKm*30;
+    const train_co2 = railKm*0.02;
+    pushRow("train", train_km, train_time, train_cost, train_co2);
+
+    msg.textContent = "完了：数値は概算。徒歩/自転車/自動車は道路網に沿っています。電車は駅間が直線近似です（背後に鉄道路線オーバーレイあり）。";
+  } catch (e) {
+    console.error(e);
+    msg.className = "err";
+    msg.textContent = "エラー：一部ルートの取得に失敗しました（通信/経路見つからずなど）。出発・到着の組み合わせを変えてお試しください。";
+  }
+}
+
+startSel.addEventListener('change', run);
+goalSel.addEventListener('change', run);
+run();
+</script>
+</body>
+</html>
